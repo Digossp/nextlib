@@ -11,4 +11,9 @@ class FfmpegLibraryTest {
     fun av1SelectsDav1d() {
         assertEquals("libdav1d", FfmpegLibrary.getCodecName(MimeTypes.VIDEO_AV1))
     }
+
+    @Test
+    fun mpeg4PartTwoSelectsMpeg4() {
+        assertEquals("mpeg4", FfmpegLibrary.getCodecName(MimeTypes.VIDEO_MP4V))
+    }
 }
