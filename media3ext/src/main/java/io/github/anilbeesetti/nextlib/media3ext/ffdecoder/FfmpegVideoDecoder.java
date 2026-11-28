@@ -17,6 +17,7 @@ import androidx.media3.decoder.VideoDecoderOutputBuffer;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.PriorityQueue;
 
 /**
  * Ffmpeg Video decoder.
@@ -44,6 +45,16 @@ final class FfmpegVideoDecoder extends
     @Nullable
     private final byte[] extraData;
     private final int rotationDegrees;
+    /**
+     * MPEG-4 Part 2 in AVI carries decode-order timestamps only, and packed B-frames put two
+     * frames in one chunk, so FFmpeg returns pairs of frames with nearly equal PTS that are
+     * presented back to back. Like VLC/Kodi, give each output frame the smallest pending input
+     * timestamp instead, which restores display-order spacing.
+     */
+    private final boolean reorderInputTimestamps;
+    private final PriorityQueue<Long> pendingTimestamps = new PriorityQueue<>();
+    private static final int MAX_PENDING_TIMESTAMPS = 32;
+    private static final long STALE_TIMESTAMP_US = 200_000;
 
     @C.VideoOutputMode
     private volatile int outputMode;
@@ -67,6 +78,7 @@ final class FfmpegVideoDecoder extends
         this.format = format;
         String mimeType = Assertions.checkNotNull(getDecoderMimeType(format));
         codecName = Assertions.checkNotNull(FfmpegLibrary.getCodecName(mimeType));
+        reorderInputTimestamps = "mpeg4".equals(codecName);
         extraData = getExtraData(mimeType, format.initializationData);
         // Format uses clockwise degrees. Ignore unsupported non-right-angle rotations.
         int rotation = format.rotationDegrees % 360;
@@ -176,6 +188,7 @@ final class FfmpegVideoDecoder extends
             nativeContext = ffmpegReset(nativeContext);
             draining = false;
             firstSamplePending = false;
+            pendingTimestamps.clear();
             if (nativeContext == 0) {
                 throw new FfmpegDecoderException("Error resetting (see logcat).");
             }
@@ -188,6 +201,13 @@ final class FfmpegVideoDecoder extends
             if (result == VIDEO_DECODER_ERROR_INVALID_DATA) return false;
             if (result != VIDEO_DECODER_SUCCESS) {
                 throw new FfmpegDecoderException("ffmpegSendPacket error (see logcat).");
+            }
+            if (reorderInputTimestamps && !inputBuffer.isEndOfStream()) {
+                pendingTimestamps.add(inputBuffer.timeUs);
+                // Frames the codec never outputs must not delay later ones indefinitely.
+                while (pendingTimestamps.size() > MAX_PENDING_TIMESTAMPS) {
+                    pendingTimestamps.poll();
+                }
             }
             draining = inputBuffer.isEndOfStream();
         }
@@ -208,6 +228,18 @@ final class FfmpegVideoDecoder extends
         // A delayed frame belongs to an earlier sample. Filter using its decoded PTS,
         // not the timestamp (or EOS marker) of the input which made it available.
         outputBuffer.format = format;
+        if (reorderInputTimestamps) {
+            // Drop timestamps of inputs that produced no frame, so video never lags behind.
+            long decodedTimeUs = outputBuffer.timeUs;
+            // AV_NOPTS_VALUE (Long.MIN_VALUE) / C.TIME_UNSET carry no position.
+            boolean hasDecodedTime = decodedTimeUs > C.TIME_UNSET;
+            while (hasDecodedTime && !pendingTimestamps.isEmpty()
+                    && pendingTimestamps.peek() < decodedTimeUs - STALE_TIMESTAMP_US) {
+                pendingTimestamps.poll();
+            }
+            Long timeUs = pendingTimestamps.poll();
+            if (timeUs != null) outputBuffer.timeUs = timeUs;
+        }
         if (firstSamplePending) {
             outputBuffer.addFlag(C.BUFFER_FLAG_FIRST_SAMPLE);
             firstSamplePending = false;
